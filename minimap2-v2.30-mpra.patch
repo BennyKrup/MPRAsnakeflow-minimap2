@@ -1,0 +1,1404 @@
+diff --git a/Makefile b/Makefile
+index d2d30e1..3dfe4a2 100644
+--- a/Makefile
++++ b/Makefile
+@@ -6,7 +6,7 @@ OBJS=		kthread.o kalloc.o misc.o bseq.o sketch.o sdust.o options.o index.o \
+ 			ksw2_ll_sse.o
+ PROG=		minimap2
+ PROG_EXTRA=	sdust minimap2-lite
+-LIBS=		-lm -lz -lpthread
++LIBS=		-lm -lz -lpthread -lstdc++
+ 
+ ifneq ($(aarch64),)
+ 	arm_neon=1
+@@ -54,8 +54,17 @@ minimap2:main.o libminimap2.a
+ minimap2-lite:example.o libminimap2.a
+ 		$(CC) $(CFLAGS) $< -o $@ -L. -lminimap2 $(LIBS)
+ 
+-libminimap2.a:$(OBJS)
+-		$(AR) -csru $@ $(OBJS)
++design.o:design.cpp design.h
++	$(CXX) -std=c++11 -O3 -Wall -c design.cpp -o $@
++
++consensus.o:consensus.cpp
++	$(CXX) -std=c++11 -O3 -Wall -c consensus.cpp -o $@
++
++votes.o:votes.cpp mpra_support.h
++	$(CXX) -std=c++11 -O3 -Wall -c votes.cpp -o $@
++
++libminimap2.a:$(OBJS) design.o votes.o consensus.o
++		$(AR) -csru $@ $(OBJS) design.o votes.o consensus.o
+ 
+ sdust:sdust.c kalloc.o kalloc.h kdq.h kvec.h kseq.h ketopt.h sdust.h
+ 		$(CC) -D_SDUST_MAIN $(CFLAGS) $< kalloc.o -o $@ -lz
+diff --git a/bseq.c b/bseq.c
+index 075a17d..83b3141 100644
+--- a/bseq.c
++++ b/bseq.c
+@@ -4,6 +4,7 @@
+ #include <assert.h>
+ #define __STDC_LIMIT_MACROS
+ #include "bseq.h"
++#include "mpra_support.h"
+ #include "kvec.h"
+ #include "kseq.h"
+ KSEQ_INIT2(, gzFile, gzread)
+@@ -69,9 +70,10 @@ static inline void kseq2bseq(kseq_t *ks, mm_bseq1_t *s, int with_qual, int with_
+ 		fprintf(stderr, "[WARNING]\033[1;31m empty sequence name in the input.\033[0m\n");
+ 	s->name = kstrdup(&ks->name);
+ 	s->seq = kstrdup(&ks->seq);
+-	for (i = 0; i < (int)ks->seq.l; ++i) // convert U to T
+-		if (s->seq[i] == 'u' || s->seq[i] == 'U')
+-			--s->seq[i];
++	if (memchr(s->seq, 'U', ks->seq.l) || memchr(s->seq, 'u', ks->seq.l)) {
++		for (i = 0; i < (int)ks->seq.l; ++i)
++			if (s->seq[i] == 'u' || s->seq[i] == 'U') --s->seq[i];
++	}
+ 	s->qual = with_qual && ks->qual.l? kstrdup(&ks->qual) : 0;
+ 	s->comment = with_comment && ks->comment.l? kstrdup(&ks->comment) : 0;
+ 	s->l_seq = ks->seq.l;
+@@ -167,3 +169,40 @@ int mm_bseq_eof(mm_bseq_file_t *fp)
+ {
+ 	return (ks_eof(fp->ks->f) && fp->s.seq == 0);
+ }
++
++/* Build an upper bound on support. Saturation at the reporting threshold is exact for pruning. */
++int mpra_support_main(const char *width_arg, int raw_barcodes)
++{
++    char *end = NULL;
++    long width = strtol(width_arg, &end, 10);
++    if (*end || width < 1 || width > 16) return 1;
++    mm_bseq_file_t *input = mm_bseq_open("-");
++    unsigned char *counts = (unsigned char *)calloc(2 * MPRA_SUPPORT_SIZE, 1);
++    if (!input || !counts) return 1;
++    kseq_t *q = input->ks;
++    int status, ok = 1;
++    while ((status = kseq_read(q)) >= 0) {
++        const char *s = q->seq.s;
++        if (!raw_barcodes) {
++            const char *tag = q->comment.l ? strstr(q->comment.s, "XI:Z:") : NULL;
++            if (!tag) { ok=0; break; }
++            s = tag+5;
++        }
++        uint32_t key;
++        if (s && barcode_code(s, (int)width, &key)) {
++            for (int row=0; row<2; ++row) {
++                unsigned char *cell = counts + support_slot(key,row);
++                if (*cell < 3) ++*cell;
++            }
++        }
++    }
++    if (status < -1) ok=0;
++    mm_bseq_close(input);
++    if (ok) {
++        unsigned char header[] = {'M','P','R','3', (unsigned char)width};
++        ok = fwrite(header,1,sizeof(header),stdout)==sizeof(header) &&
++             fwrite(counts,1,2*MPRA_SUPPORT_SIZE,stdout)==2*MPRA_SUPPORT_SIZE && !fflush(stdout);
++    }
++    free(counts);
++    return ok ? 0 : 1;
++}
+diff --git a/consensus.cpp b/consensus.cpp
+new file mode 100644
+index 0000000..41b8402
+--- /dev/null
++++ b/consensus.cpp
+@@ -0,0 +1,114 @@
++// Reduce sorted native evidence. The upstream ambiguous row uses the modal
++// method of the last label in evidence order, even when a different label won.
++#include <cerrno>
++#include <climits>
++#include <cstdint>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <stdexcept>
++#include <zlib.h>
++
++namespace {
++struct gzip_output {
++    gzFile file;
++    explicit gzip_output(const char *path) : file(gzopen(path, "wb6")) {
++        if (!file) throw std::runtime_error("cannot open consensus output");
++        gzbuffer(file, 1 << 17);
++    }
++    void put(const std::string &s) {
++        if (s.size() > INT_MAX || gzwrite(file, s.data(), (unsigned)s.size()) != (int)s.size())
++            throw std::runtime_error("consensus write failed");
++    }
++    void finish() {
++        int status = gzclose(file);
++        file = nullptr;
++        if (status != Z_OK) throw std::runtime_error("consensus close failed");
++    }
++    ~gzip_output() { if (file) gzclose(file); }
++};
++
++struct reducer {
++    gzip_output &accepted, &all;
++    uint64_t minimum;
++    double fraction;
++    std::string barcode, label, method, modal, winner, winning_method;
++    uint64_t total=0, in_label=0, in_method=0, modal_count=0, best=0, reported=0;
++    reducer(gzip_output &a, gzip_output &b, uint64_t m, double f)
++        : accepted(a), all(b), minimum(m), fraction(f) {}
++    void end_method() {
++        if (in_method > modal_count) { modal_count = in_method; modal = method; }
++        in_method = 0;
++    }
++    void end_label() {
++        end_method();
++        if (in_label > best) { best=in_label; winner=label; winning_method=modal; }
++        in_label=0;
++    }
++    void finish() {
++        if (!total) return;
++        end_label();
++        bool pass = best >= minimum && double(best) / double(total) >= fraction;
++        const std::string &quality = pass ? winning_method : modal;
++        all.put(barcode + "\t" + (pass ? winner : "ambiguous") + "\t" + quality + "\t" +
++                std::to_string(best) + "/" + std::to_string(total) + "\n");
++        if (pass && winner != "other" && winner != "ambiguous") {
++            accepted.put(barcode + "\t" + winner + "\n");
++            ++reported;
++        }
++        total=0; best=0;
++    }
++    void consume(const char *bc, const char *ref, const char *how) {
++        if (!total || barcode != bc) {
++            if (total && barcode.compare(bc) > 0) throw std::runtime_error("unsorted barcode");
++            finish();
++            barcode=bc; label=ref; method=how; modal_count=0;
++        } else if (label != ref) {
++            if (label.compare(ref) > 0) throw std::runtime_error("unsorted label");
++            end_label();
++            label=ref; method=how; modal_count=0;
++        } else if (method != how) {
++            if (method.compare(how) > 0) throw std::runtime_error("unsorted method");
++            end_method(); method=how;
++        }
++        ++total; ++in_label; ++in_method;
++    }
++};
++}
++extern "C" int mpra_consensus_main(char **args) {
++    char *line=nullptr;
++    size_t cap=0;
++    try {
++        char *end=nullptr;
++        long width=std::strtol(args[0],&end,10);
++        if (*end || width < 1 || width > 16) throw std::runtime_error("invalid barcode length");
++        ++args;
++        errno=0;
++        unsigned long long minimum=std::strtoull(args[0],&end,10);
++        if (errno || *end || args[0][0]=='-' || minimum<1) throw std::runtime_error("invalid minimum support");
++        double fraction=std::strtod(args[1],&end);
++        if (*end || !std::isfinite(fraction) || fraction<=0.5 || fraction>1)
++            throw std::runtime_error("invalid fraction");
++        gzip_output accepted(args[2]), all(args[3]);
++        reducer votes(accepted,all,minimum,fraction);
++        ssize_t n;
++        while ((n=getline(&line,&cap,stdin))>=0) {
++            if (n && line[n-1]=='\n') line[--n]=0;
++            char *name=std::strchr(line,'\t');
++            char *method=name ? std::strchr(name+1,'\t') : nullptr;
++            if (!method || std::strchr(method+1,'\t')) throw std::runtime_error("invalid evidence row");
++            if (name-line != width) continue;
++            *name++=0; *method++=0;
++            votes.consume(line,name,method);
++        }
++        if (ferror(stdin)) throw std::runtime_error("error reading evidence");
++        votes.finish();
++        accepted.finish(); all.finish();
++        if (!votes.reported) throw std::runtime_error("empty accepted barcode table");
++        std::free(line); return 0;
++    } catch (const std::exception &e) {
++        std::free(line); std::fprintf(stderr,"minimap2 consensus: %s\n",e.what()); return 1;
++    }
++}
+diff --git a/design.cpp b/design.cpp
+new file mode 100644
+index 0000000..9671bd2
+--- /dev/null
++++ b/design.cpp
+@@ -0,0 +1,239 @@
++#include "design.h"
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace {
++constexpr int seed_len = 15, stride = 16, radius = 3, max_candidates = 64, max_len = 512;
++int base(char c) {
++    switch (c) {
++        case 'A': case 'a': return 0;
++        case 'C': case 'c': return 1;
++        case 'G': case 'g': return 2;
++        case 'T': case 't': return 3;
++        default: return 4;
++    }
++}
++uint64_t fingerprint(const char *s, int n) {
++    uint64_t h = n, word;
++    while (n >= 8) {
++        memcpy(&word, s, 8);
++        h = (h ^ word) * UINT64_C(0x9e3779b185ebca87);
++        s += 8; n -= 8;
++    }
++    word = 0; memcpy(&word, s, n);
++    return (h ^ word) * UINT64_C(0x9e3779b185ebca87);
++}
++constexpr uint64_t seed_mask = (UINT64_C(1) << (2*seed_len)) - 1;
++// Contiguous posting lists avoid a separate allocation for each sampled seed.
++// Compact counting-sort index: every matching posting is retained.
++struct seed_table {
++    std::vector<uint32_t> offsets;
++    std::vector<uint64_t> entries;
++    uint32_t mask=0;
++    uint32_t bin(uint32_t key) const {
++        key ^= key>>16; key*=0x85ebca6bU; key^=key>>13;
++        return key & mask;
++    }
++    template<class Emit> void scan(const std::vector<std::string> &refs, Emit emit) {
++        for(size_t oid=0;oid<refs.size();++oid) {
++            const auto &s=refs[oid];
++            for(size_t st=0;st+seed_len<=s.size();st+=stride) {
++                uint32_t key=0; bool valid=true;
++                for(int j=0;j<seed_len;++j) {
++                    int b=base(s[st+j]);
++                    if(b==4) { valid=false; break; }
++                    key=(key<<2)|uint32_t(b);
++                }
++                if(valid) emit(key,uint32_t(oid));
++            }
++        }
++    }
++    void build(size_t maximum,const std::vector<std::string> &refs) {
++        size_t bins=16;
++        while(bins<maximum/8 && bins<(1U<<22)) bins*=2;
++        mask=uint32_t(bins-1);
++        offsets.assign(bins+1,0);
++        if(maximum>=UINT32_MAX) { fprintf(stderr,"Oligo seed index exceeds 32-bit addressing\n"); exit(1); }
++        scan(refs,[&](uint32_t key,uint32_t){ ++offsets[bin(key)+1]; });
++        for(size_t i=1;i<=bins;++i) offsets[i]+=offsets[i-1];
++        entries.resize(offsets.back());
++        auto next=offsets;
++        scan(refs,[&](uint32_t key,uint32_t oid){ entries[next[bin(key)]++]=(uint64_t(key)<<32)|oid; });
++    }
++};
++// The first hash selects a small contiguous bucket. Every possible match is
++// checked against the full sequence, including duplicates and reverse strands.
++struct exact_table {
++    std::vector<uint32_t> offsets, orientations;
++    uint32_t mask = 0;
++    void build(const std::vector<std::pair<uint32_t,uint32_t>> &records) {
++        size_t bins = 1;
++        while (bins < records.size() && bins < (size_t(1) << 30)) bins <<= 1;
++        mask = uint32_t(bins-1);
++        offsets.assign(bins + 1, 0);
++        for (const auto &record : records) ++offsets[(record.first & mask) + 1];
++        for (size_t i=1; i<=bins; ++i) offsets[i] += offsets[i-1];
++        orientations.resize(records.size());
++        auto next = offsets;
++        for (const auto &record : records)
++            orientations[next[record.first & mask]++] = record.second;
++    }
++    static uint32_t hash(const char *s, int n) {
++        uint64_t value = fingerprint(s,n);
++        return uint32_t(value ^ (value >> 32));
++    }
++};
++struct pattern {
++    uint64_t eq[5][max_len/64] = {};
++    int length;
++    pattern(const char *q, int n): length(n) {
++        for (int i=0; i<n; ++i) {
++            int b = base(q[i]);
++            if (b < 4) eq[b][i/64] |= UINT64_C(1) << (i%64);
++        }
++    }
++    // Myers recurrence over fixed-width limbs. The zero carry into the low
++    // shift gives free target prefixes. Taking the minimum frees suffixes.
++    int distance(const std::string &ref) const {
++        uint64_t pv[max_len/64], mv[max_len/64] = {};
++        std::fill(pv, pv+max_len/64, ~UINT64_C(0));
++        const int words = (length+63)/64;
++        const uint64_t top = UINT64_C(1) << ((length-1)%64);
++        int score = length, best = length;
++        for (char c: ref) {
++            const uint64_t *e = eq[base(c)];
++            uint64_t carry_add = 0, carry_p = 0, carry_m = 0;
++            for (int w=0; w<words; ++w) {
++                uint64_t p=pv[w], m=mv[w], match=e[w], xv=match|m;
++                uint64_t a=match&p, sum=a+p, next_carry=sum<a;
++                uint64_t full=sum+carry_add;
++                carry_add=next_carry | (full<sum);
++                uint64_t xh=(full^p)|match, ph=m|~(xh|p), mh=p&xh;
++                if (w+1==words) score += !!(ph&top) - !!(mh&top);
++                uint64_t hp=(ph<<1)|carry_p, hm=(mh<<1)|carry_m;
++                carry_p=ph>>63; carry_m=mh>>63;
++                pv[w]=hm|~(xv|hp); mv[w]=hp&xv;
++            }
++            best=std::min(best,score);
++        }
++        return best;
++    }
++};
++}
++
++struct design_index {
++    int longest = 0;
++    std::vector<std::string> oriented;
++    exact_table exact;
++    seed_table seeds;
++};
++extern "C" design_index *design_open(const mm_idx_t *mi) {
++    if (!mi->S || mi->n_seq == 0) return nullptr;
++    for (uint32_t r=0; r<mi->n_seq; ++r) if (mi->seq[r].len > max_len) return nullptr;
++    auto *idx = new design_index;
++    idx->oriented.reserve(2ULL*mi->n_seq);
++    size_t bound=0;
++    size_t full_orientations=0;
++    for (uint32_t r=0;r<mi->n_seq;++r)
++        idx->longest=std::max(idx->longest,int(mi->seq[r].len));
++    for (uint32_t r=0;r<mi->n_seq;++r)
++        if (int(mi->seq[r].len)==idx->longest) full_orientations+=2;
++    std::vector<std::pair<uint32_t,uint32_t>> records;
++    records.reserve(full_orientations);
++    for (uint32_t r=0; r<mi->n_seq; ++r) bound+=2*(1+mi->seq[r].len/stride);
++
++    for (uint32_t r=0; r<mi->n_seq; ++r) {
++        int n=mi->seq[r].len;
++        if (!n) { delete idx; return nullptr; }
++        std::array<uint8_t,max_len> buf;
++        if (mm_idx_getseq(mi,r,0,n,buf.data())!=n) { delete idx; return nullptr; }
++        std::string f(n,'N'), rev(n,'N');
++        bool concrete=true;
++        for (int i=0; i<n; ++i) {
++            int b=buf[i]; if(b>3) { concrete=false; continue; }
++            f[i]="ACGT"[b]; rev[n-1-i]="TGCA"[b];
++        }
++
++        idx->oriented.push_back(std::move(f));
++        idx->oriented.push_back(std::move(rev));
++        if (concrete && n == idx->longest) {
++            for (size_t id = idx->oriented.size()-2; id < idx->oriented.size(); ++id)
++                records.emplace_back(exact_table::hash(idx->oriented[id].data(), n), uint32_t(id));
++        }
++    }
++    idx->exact.build(records);
++    std::vector<std::pair<uint32_t,uint32_t>>().swap(records);
++    idx->seeds.build(bound,idx->oriented);
++    return idx;
++}
++extern "C" void design_close(design_index *index) { delete index; }
++extern "C" int design_exact(const design_index *idx,const char *query,int n,design_call *call) {
++    if (n!=idx->longest) return 0;
++    uint32_t bucket = exact_table::hash(query,n) & idx->exact.mask;
++    int found=-1;
++    for (uint32_t i=idx->exact.offsets[bucket]; i<idx->exact.offsets[bucket+1]; ++i) {
++        int oid = int(idx->exact.orientations[i]);
++        const auto &s=idx->oriented[oid];
++        if (int(s.size())!=n || memcmp(query,s.data(),n)) continue;
++        // Ambiguous strand or label stays on minimap2's normal path.
++        if (found>=0) return 0;
++        found=oid;
++    }
++    if (found<0) return 0;
++    *call={found/2,found%2,DESIGN_EXACT}; return 1;
++}
++extern "C" void design_decide(const design_index *idx,const char *query,int n,
++                              const mm_reg1_t *r, design_call *call) {
++    int missing=0;
++    for (int i=0;i<n;++i) missing += base(query[i])==4;
++    bool ambiguous_base=missing>0;
++    bool confident=r && r->mapq>=1 && !ambiguous_base;
++    *call={confident?r->rid:-1,0,confident?DESIGN_MAPPER:DESIGN_ABSTAIN};
++    bool review_clipping=confident && r->mapq<30 && (r->qs>0 || r->qe<n);
++    if (confident && !review_clipping) return;
++    if (n<(radius+1)*(seed_len+stride-1) || n>max_len) return;
++    int allowance=std::min({radius+missing,7,n/(seed_len+stride-1)-1});
++    int candidates[max_candidates], count=0;
++    // With at most allowance edits, one of allowance+1 disjoint blocks is intact.
++    // An ambiguous base counts as a mismatch in the verifier. It also adds
++    // search slack, up to the number of blocks this read can support.
++    // The first 16 possible 15-mer starts in each intact block cover all
++    // reference sampling phases. Both orientations were indexed.
++    for (int block=0;block<=allowance;++block) {
++        int start=block*n/(allowance+1);
++        uint64_t key=0; int run=0;
++        for (int j=0;j<seed_len+stride-1;++j) {
++            int b=base(query[start+j]);
++            if (b==4) { run=0; key=0; continue; }
++            key=((key<<2)|b)&seed_mask; ++run;
++            if (run<seed_len) continue;
++            auto bin=idx->seeds.bin(key);
++            for (uint32_t h=idx->seeds.offsets[bin]; h<idx->seeds.offsets[bin+1]; ++h) {
++                uint64_t entry=idx->seeds.entries[h];
++                if(uint32_t(entry>>32)!=key) continue;
++                int oid=int(uint32_t(entry));
++                if (std::find(candidates,candidates+count,oid)!=candidates+count) continue;
++                if (count==max_candidates) return;
++                candidates[count++]=oid;
++            }
++        }
++    }
++    if (!count) return;
++    pattern read(query,n);
++    int best=allowance+1, winner=-1; bool tie=false;
++    for (int j=0;j<count;++j) {
++        int oid=candidates[j], dist=read.distance(idx->oriented[oid]);
++        if (dist<best) { best=dist; winner=oid/2; tie=false; }
++        else if (dist==best && oid/2!=winner) tie=true;
++    }
++    if (best<=allowance && !tie) *call={winner,0,DESIGN_EDIT};
++    else if (best<=allowance && !confident) *call={-1,0,DESIGN_TIE};
++}
+diff --git a/design.h b/design.h
+new file mode 100644
+index 0000000..f2ae3cf
+--- /dev/null
++++ b/design.h
+@@ -0,0 +1,23 @@
++#ifndef MPRA_DESIGN_H
++#define MPRA_DESIGN_H
++#include "minimap.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++typedef struct design_index design_index;
++enum { DESIGN_EXACT=1, DESIGN_EDIT, DESIGN_TIE, DESIGN_MAPPER, DESIGN_ABSTAIN };
++static inline const char *design_method_name(int method)
++{
++    static const char *const names[] = {"unknown", "exact", "edit", "tie", "mapper", "abstain"};
++    return names[method];
++}
++typedef struct { int label, strand, method; } design_call;
++design_index *design_open(const mm_idx_t *index);
++void design_close(design_index *index);
++int design_exact(const design_index *index, const char *query, int length, design_call *call);
++void design_decide(const design_index *index, const char *query, int length,
++                   const mm_reg1_t *primary, design_call *call);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/hit.c b/hit.c
+index 1bd9683..4ede68c 100644
+--- a/hit.c
++++ b/hit.c
+@@ -49,6 +49,15 @@ static inline uint64_t hash64(uint64_t key)
+ 	return key;
+ }
+ 
++uint64_t mpra_anchor_key(mm128_t first)
++{
++    return hash64(first.x) + hash64(first.y);
++}
++uint32_t mpra_region_hash(uint64_t key, uint32_t count, uint32_t name_hash)
++{
++    return count ^ (uint32_t)hash64(key ^ name_hash);
++}
++
+ mm_reg1_t *mm_gen_regs(void *km, uint32_t hash, int qlen, int n_u, uint64_t *u, mm128_t *a, int is_qstrand) // convert chains to hits
+ {
+ 	mm128_t *z, tmp;
+diff --git a/index.c b/index.c
+index 9685006..5f03806 100644
+--- a/index.c
++++ b/index.c
+@@ -291,7 +291,7 @@ static void mm_idx_post(mm_idx_t *mi, int n_threads)
+ #include "bseq.h"
+ 
+ typedef struct {
+-	int mini_batch_size;
++	int mini_batch_size, sketch_threads;
+ 	uint64_t batch_size, sum_len;
+ 	mm_bseq_file_t *fp;
+ 	mm_idx_t *mi;
+@@ -300,7 +300,8 @@ typedef struct {
+ typedef struct {
+     int n_seq;
+ 	mm_bseq1_t *seq;
+-	mm128_v a;
++	mm128_v a, *blocks;
++    int n_blocks;
+ } step_t;
+ 
+ static void mm_idx_add(mm_idx_t *mi, int n, const mm128_t *a)
+@@ -312,6 +313,22 @@ static void mm_idx_add(mm_idx_t *mi, int n, const mm128_t *a)
+ 	}
+ }
+ 
++typedef struct { const mm_idx_t *mi; step_t *step; } sketch_job_t;
++static void sketch_oligo_block(void *arg, long block, int tid)
++{
++    sketch_job_t *job=(sketch_job_t*)arg;
++    step_t *s=job->step;
++    const mm_idx_t *mi=job->mi;
++    int begin=block*256, end=begin+256, i;
++    if (end>s->n_seq) end=s->n_seq;
++    for (i=begin; i<end; ++i) {
++        mm_bseq1_t *t=&s->seq[i];
++        if (t->l_seq>0)
++            mm_sketch(0,t->seq,t->l_seq,mi->w,mi->k,t->rid,mi->flag&MM_I_HPC,&s->blocks[block]);
++        else if(mm_verbose>=2) fprintf(stderr,"[WARNING] zero-length reference %s\n",t->name);
++        free(t->seq); free(t->name);
++    }
++}
+ static void *worker_pipeline(void *shared, int step, void *in)
+ {
+ 	int i;
+@@ -368,6 +385,15 @@ static void *worker_pipeline(void *shared, int step, void *in)
+ 		} else free(s);
+     } else if (step == 1) { // step 1: compute sketch
+         step_t *s = (step_t*)in;
++        if (p->sketch_threads>1 && s->n_seq>=1024) {
++            sketch_job_t job={p->mi,s};
++            s->n_blocks=(s->n_seq+255)/256;
++            s->blocks=(mm128_v*)calloc(s->n_blocks,sizeof(mm128_v));
++            if (!s->blocks) abort();
++            kt_for(p->sketch_threads,sketch_oligo_block,&job,s->n_blocks);
++            free(s->seq); s->seq=0;
++            return s;
++        }
+ 		for (i = 0; i < s->n_seq; ++i) {
+ 			mm_bseq1_t *t = &s->seq[i];
+ 			if (t->l_seq > 0)
+@@ -380,7 +406,13 @@ static void *worker_pipeline(void *shared, int step, void *in)
+ 		return s;
+     } else if (step == 2) { // dispatch sketch to buckets
+         step_t *s = (step_t*)in;
+-		mm_idx_add(p->mi, s->a.n, s->a.a);
++        if (s->blocks) {
++            for (i=0; i<s->n_blocks; ++i) {
++                mm_idx_add(p->mi,s->blocks[i].n,s->blocks[i].a);
++                free(s->blocks[i].a);
++            }
++            free(s->blocks);
++        } else mm_idx_add(p->mi, s->a.n, s->a.a);
+ 		kfree(0, s->a.a); free(s);
+ 	}
+     return 0;
+@@ -392,8 +424,12 @@ mm_idx_t *mm_idx_gen(mm_bseq_file_t *fp, int w, int k, int b, int flag, int mini
+ 	if (fp == 0 || mm_bseq_eof(fp)) return 0;
+ 	memset(&pl, 0, sizeof(pipeline_t));
+ 	pl.mini_batch_size = (uint64_t)mini_batch_size < batch_size? mini_batch_size : batch_size;
++    if (getenv("MPRA_DESIGN_ASSIGN") && strcmp(getenv("MPRA_DESIGN_ASSIGN"),"1")==0 &&
++        batch_size>=UINT64_C(4000000000) && pl.mini_batch_size>4000000)
++        pl.mini_batch_size=4000000;
+ 	pl.batch_size = batch_size;
+ 	pl.fp = fp;
++    if (getenv("MPRA_DESIGN_ASSIGN") && strcmp(getenv("MPRA_DESIGN_ASSIGN"),"1")==0) pl.sketch_threads=n_threads;
+ 	pl.mi = mm_idx_init(w, k, b, flag);
+ 
+ 	kt_pipeline(n_threads < 3? n_threads : 3, worker_pipeline, &pl, 3);
+diff --git a/lchain.c b/lchain.c
+index 07d7ef8..db94c4e 100644
+--- a/lchain.c
++++ b/lchain.c
+@@ -150,6 +150,9 @@ mm128_t *mg_lchain_dp(int max_dist_x, int max_dist_y, int bw, int max_skip, int
+ { // TODO: make sure this works when n has more than 32 bits
+ 	int32_t *f, *t, *v, n_u, n_v, mmax_f = 0, max_drop = bw;
+ 	int64_t *p, i, j, max_ii, st = 0;
++    const int linear_allowed = n_seg == 1 && !is_cdna && chn_pen_skip == 0.0f &&
++                               chn_pen_gap >= 0.0f && max_iter > 0 && bw >= 0 && n <= INT32_MAX;
++    int linear_prefix = 0;
+ 	uint64_t *u;
+ 
+ 	if (_u) *_u = 0, *n_u_ = 0;
+@@ -171,20 +174,43 @@ mm128_t *mg_lchain_dp(int max_dist_x, int max_dist_y, int bw, int max_skip, int
+ 		int32_t max_f = a[i].y>>32&0xff, n_skip = 0;
+ 		while (st < i && (a[i].x>>32 != a[st].x>>32 || a[i].x > a[st].x + max_dist_x)) ++st;
+ 		if (i - st > max_iter) st = i - max_iter;
+-		for (j = i - 1; j >= st; --j) {
+-			int32_t sc;
+-			sc = comput_sc(&a[i], &a[j], max_dist_x, max_dist_y, bw, chn_pen_gap, chn_pen_skip, is_cdna, n_seg);
+-			if (sc == INT32_MIN) continue;
+-			sc += f[j];
+-			if (sc > max_f) {
+-				max_f = sc, max_j = j;
+-				if (n_skip > 0) --n_skip;
+-			} else if (t[j] == (int32_t)i) {
+-				if (++n_skip > max_skip)
+-					break;
++        int fast = 0;
++        if (i == 0 || a[i].x >> 32 != a[i-1].x >> 32) {
++            linear_prefix = linear_allowed;
++        } else if (linear_prefix) {
++            int64_t dr = (int64_t)(uint32_t)a[i].x - (uint32_t)a[i-1].x;
++            int64_t dq = (int64_t)(uint32_t)a[i].y - (uint32_t)a[i-1].y;
++            int32_t span = (a[i].y >> 32) & 0xff;
++            linear_prefix = i-1 >= st && dq > 0 && dr == dq && dq <= max_dist_x &&
++                            dq <= max_dist_y && a[i].y >> 32 == a[i-1].y >> 32 &&
++                            span > 0 && (uint32_t)a[i].y <= INT32_MAX &&
++                            f[i-1] <= INT32_MAX - span;
++            if (linear_prefix) {
++                /* On this prefix, a link adds min(span, distance). Summing adjacent
++                   links dominates every jump. The immediate predecessor wins ties
++                   in the original reverse scan. Scratch marks expire at this i. */
++                max_f = f[i-1] + (dq < span ? (int32_t)dq : span);
++                max_j = i-1;
++                j = st-1;
++                fast = 1;
++            }
++        }
++        if (!fast) {
++			for (j = i - 1; j >= st; --j) {
++				int32_t sc;
++				sc = comput_sc(&a[i], &a[j], max_dist_x, max_dist_y, bw, chn_pen_gap, chn_pen_skip, is_cdna, n_seg);
++				if (sc == INT32_MIN) continue;
++				sc += f[j];
++				if (sc > max_f) {
++					max_f = sc, max_j = j;
++					if (n_skip > 0) --n_skip;
++				} else if (t[j] == (int32_t)i) {
++					if (++n_skip > max_skip)
++						break;
++				}
++				if (p[j] >= 0) t[p[j]] = i;
+ 			}
+-			if (p[j] >= 0) t[p[j]] = i;
+-		}
++        }
+ 		end_j = j;
+ 		if (max_ii < 0 || a[i].x - a[max_ii].x > (int64_t)max_dist_x) {
+ 			int32_t max = INT32_MIN;
+diff --git a/main.c b/main.c
+index 3db0ade..11cac43 100644
+--- a/main.c
++++ b/main.c
+@@ -129,8 +129,13 @@ static inline void yes_or_no(mm_mapopt_t *opt, int64_t flag, int long_idx, const
+ 	}
+ }
+ 
++int mpra_consensus_main(char **args);
++int mpra_support_main(const char *width, int raw_barcodes);
+ int main(int argc, char *argv[])
+ {
++    if (argc == 7 && !strcmp(argv[1],"--mpra-consensus")) return mpra_consensus_main(argv+2);
++    if (argc == 3 && (!strcmp(argv[1],"--mpra-support") || !strcmp(argv[1],"--mpra-raw-support")))
++        return mpra_support_main(argv[2], !strcmp(argv[1],"--mpra-raw-support"));
+ 	const char *opt_str = "2aSDw:k:K:t:r:f:Vv:g:G:I:d:XT:s:x:Hcp:M:n:z:A:B:b:O:E:m:N:Qu:R:hF:LC:yYPo:e:U:J:j:";
+ 	ketopt_t o = KETOPT_INIT;
+ 	mm_mapopt_t opt;
+@@ -435,6 +440,10 @@ int main(int argc, char *argv[])
+ 	if (opt.best_n == 0 && (opt.flag&MM_F_CIGAR) && mm_verbose >= 2)
+ 		fprintf(stderr, "[WARNING]\033[1;31m `-N 0' reduces alignment accuracy. Please use --secondary=no to suppress secondary alignments.\033[0m\n");
+ 	while ((mi = mm_idx_reader_read(idx_rdr, n_threads)) != 0) {
++        if (getenv("MPRA_DESIGN_ASSIGN") && strcmp(getenv("MPRA_DESIGN_ASSIGN"),"1")==0 &&
++            (!mm_idx_reader_eof(idx_rdr) || mi->index!=0)) {
++            fprintf(stderr,"Design assignment requires a single-part reference index.\n"); return 1;
++        }
+ 		int ret;
+ 		if ((opt.flag & MM_F_CIGAR) && (mi->flag & MM_I_NO_SEQ)) {
+ 			fprintf(stderr, "[ERROR] the prebuilt index doesn't contain sequences.\n");
+@@ -442,7 +451,11 @@ int main(int argc, char *argv[])
+ 			mm_idx_reader_close(idx_rdr);
+ 			return 1;
+ 		}
+-		if ((opt.flag & MM_F_OUT_SAM) && idx_rdr->n_parts == 1) {
++		int table = getenv("MPRA_BARCODE_TABLE") && strcmp(getenv("MPRA_BARCODE_TABLE"),"1")==0;
++        if (table && (!mm_idx_reader_eof(idx_rdr) || mi->index)) {
++            fprintf(stderr,"Barcode table requires a single-part index.\n"); return 1;
++        }
++        if (!table && (opt.flag & MM_F_OUT_SAM) && idx_rdr->n_parts == 1) {
+ 			if (mm_idx_reader_eof(idx_rdr)) {
+ 				if (opt.split_prefix == 0)
+ 					ret = mm_write_sam_hdr(mi, rg, MM_VERSION, argc, argv);
+diff --git a/map.c b/map.c
+index 54f78a4..ac267b0 100644
+--- a/map.c
++++ b/map.c
+@@ -9,6 +9,14 @@
+ #include "mmpriv.h"
+ #include "bseq.h"
+ #include "khash.h"
++#include "singleton.h"
++#include "design.h"
++typedef struct vote_buffer vote_buffer;
++vote_buffer *vote_open(const mm_idx_t *idx);
++int vote_has_support(const vote_buffer *v);
++int vote_below_support(const vote_buffer *v, const char *comment);
++void vote_add(vote_buffer *v, const char *comment, int label, int method);
++void vote_finish(vote_buffer *v);
+ 
+ mm_tbuf_t *mm_tbuf_init(void)
+ {
+@@ -235,6 +243,9 @@ void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, const ch
+ 	mm128_v mv = {0,0,0};
+ 	mm_reg1_t *regs0;
+ 	km_stat_t kmst;
++    mpra_entry_t *entry = 0;
++    uint64_t anchor_key = 0;
++    uint32_t chain_count = 0;
+ 	float chn_pen_gap, chn_pen_skip;
+ 
+ 	for (i = 0, qlen_sum = 0; i < n_segs; ++i)
+@@ -247,6 +258,14 @@ void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, const ch
+ 	hash ^= __ac_Wang_hash(qlen_sum) + __ac_Wang_hash(opt->seed);
+ 	hash  = __ac_Wang_hash(hash);
+ 
++    if (b->mpra_cache && b->mpra_cache->slots && n_segs == 1 && qlen_sum <= MPRA_MAX_BASES) {
++        ++b->mpra_cache->checks;
++        entry = mpra_slot(b->mpra_cache, seqs[0], qlen_sum);
++        if (mpra_restore(entry, seqs[0], qlen_sum, hash, b, n_regs, regs)) {
++            ++b->mpra_cache->hits;
++            return;
++        }
++    }
+ 	collect_minimizers(b->km, opt, mi, n_segs, qlens, seqs, &mv);
+ 	if (opt->q_occ_frac > 0.0f) mm_seed_mz_flt(b->km, &mv, opt->mid_occ, opt->q_occ_frac);
+ 	if (opt->flag & MM_F_HEAP_SORT) a = collect_seed_hits_heap(b->km, opt, opt->mid_occ, mi, qname, &mv, qlen_sum, &n_a, &rep_len, &n_mini_pos, &mini_pos);
+@@ -317,6 +336,10 @@ void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, const ch
+ 	b->frag_gap = max_chain_gap_ref;
+ 	b->rep_len = rep_len;
+ 
++    if (entry && n_regs0 == 1) {
++        anchor_key = mpra_anchor_key(a[0]);
++        chain_count = (uint32_t)u[0];
++    } else entry = 0;
+ 	regs0 = mm_gen_regs(b->km, hash, qlen_sum, n_regs0, u, a, !!(opt->flag&MM_F_QSTRAND));
+ 	if (mi->n_alt) {
+ 		mm_mark_alt(mi, n_regs0, regs0);
+@@ -340,6 +363,16 @@ void mm_map_frag_core(const mm_idx_t *mi, int n_segs, const int *qlens, const ch
+ 		regs0 = (mm_reg1_t*)realloc(regs0, sizeof(*regs0) * n_regs0);
+ 		mm_set_mapq2(b->km, n_regs0, regs0, opt->min_chain_score, opt->a, rep_len, is_sr || is_sr_rna, is_splice);
+ 		n_regs[0] = n_regs0, regs[0] = regs0;
++        if (entry && n_regs0 == 1 && mpra_eligible(regs0, qlen_sum)) {
++            entry->length = qlen_sum;
++            entry->reg = *regs0; entry->reg.p = 0;
++            entry->rep_len = b->rep_len; entry->frag_gap = b->frag_gap;
++            entry->anchor_key = anchor_key; entry->chain_count = chain_count;
++            assert(mpra_region_hash(anchor_key, chain_count, hash) == regs0->hash);
++            memcpy(entry->sequence, seqs[0], qlen_sum);
++            memcpy(entry->extra, regs0->p, sizeof(entry->extra));
++            ++b->mpra_cache->stores;
++        }
+ 	} else { // multi-segment
+ 		mm_seg_t *seg;
+ 		seg = mm_seg_gen(b->km, hash, n_segs, qlens, n_regs0, regs0, n_regs, regs, a); // split fragment chain to separate segment chains
+@@ -401,6 +434,10 @@ mm_reg1_t *mm_map(const mm_idx_t *mi, int qlen, const char *seq, int *n_regs, mm
+  **************************/
+ 
+ typedef struct {
++	design_index *design;
++    vote_buffer *votes;
++    int support_gate;
++    mpra_cache_t *mpra_caches;
+ 	int n_processed, n_threads, n_fp;
+ 	int64_t mini_batch_size;
+ 	const mm_mapopt_t *opt;
+@@ -414,7 +451,8 @@ typedef struct {
+ } pipeline_t;
+ 
+ typedef struct {
+-	const pipeline_t *p;
++	design_call *calls;
++    const pipeline_t *p;
+     int n_seq, n_frag;
+ 	mm_bseq1_t *seq;
+ 	int *n_reg, *seg_off, *n_seg, *rep_len, *frag_gap;
+@@ -429,6 +467,7 @@ static void worker_for(void *_data, long i, int tid) // kt_for() callback
+ 	const char *qseqs[MM_MAX_SEG];
+ 	double t = 0.0;
+ 	mm_tbuf_t *b = s->buf[tid];
++    if (s->p->mpra_caches) b->mpra_cache = &s->p->mpra_caches[tid];
+ 	assert(s->n_seg[i] <= MM_MAX_SEG);
+ 	if (mm_dbg_flag & MM_DBG_PRINT_QNAME) {
+ 		fprintf(stderr, "QR\t%s\t%d\t%d\n", s->seq[off].name, tid, s->seq[off].l_seq);
+@@ -440,6 +479,16 @@ static void worker_for(void *_data, long i, int tid) // kt_for() callback
+ 		qlens[j] = s->seq[off + j].l_seq;
+ 		qseqs[j] = s->seq[off + j].seq;
+ 	}
++    if (s->calls) {
++        if (s->n_seg[i] != 1) {
++            fprintf(stderr, "Design mode requires independent, merged reads.\n"); exit(1);
++        }
++        if (s->p->support_gate && vote_below_support(s->p->votes,s->seq[off].comment)) {
++            s->calls[off].label = -2;
++            return;
++        }
++        if (design_exact(s->p->design,qseqs[0],qlens[0],&s->calls[off])) return;
++    }
+ 	if (s->p->opt->flag & MM_F_INDEPEND_SEG) {
+ 		for (j = 0; j < s->n_seg[i]; ++j) {
+ 			mm_map_frag(s->p->mi, 1, &qlens[j], &qseqs[j], &s->n_reg[off+j], &s->reg[off+j], b, s->p->opt, s->seq[off+j].name);
+@@ -453,6 +502,12 @@ static void worker_for(void *_data, long i, int tid) // kt_for() callback
+ 			s->frag_gap[off + j] = b->frag_gap;
+ 		}
+ 	}
++    if (s->calls) {
++        mm_reg1_t *primary = NULL;
++        for (j=0; j<s->n_reg[off]; ++j)
++            if (s->reg[off][j].sam_pri) { primary=&s->reg[off][j]; break; }
++        design_decide(s->p->design,qseqs[0],qlens[0],primary,&s->calls[off]);
++    }
+ 	for (j = 0; j < s->n_seg[i]; ++j) // flip the query strand and coordinate to the original read strand
+ 		if (s->n_seg[i] == 2 && ((j == 0 && (pe_ori>>1&1)) || (j == 1 && (pe_ori&1)))) {
+ 			int k, t;
+@@ -538,13 +593,35 @@ static void merge_hits(step_t *s)
+ 	km_destroy(km);
+ }
+ 
++// Fetch adjacent observations together to amortize scheduling and keep their metadata on-core.
++static void worker_design_block(void *data, long block, int tid)
++{
++    step_t *s = (step_t *)data;
++    long start = block * 16, end = start + 16;
++    if (end > s->n_frag) end = s->n_frag;
++    for (long i = start; i < end; ++i) worker_for(data, i, tid);
++}
++
++static void design_record(const char *record, const design_call *call, const mm_idx_t *mi,
++                          const mm_reg1_t *alignment)
++{
++    if (!call) { mm_err_puts(record); return; }
++    int primary = !alignment || alignment->sam_pri;
++    int accepted = primary && call->label >= 0;
++    
++    if (fprintf(stdout, "%s\txa:i:%d\txe:Z:%s", record, accepted, design_method_name(call->method)) < 0) exit(1);
++    if (accepted && (!alignment || alignment->rid != call->label))
++        if (fprintf(stdout, "\txr:Z:%s", mi->seq[call->label].name) < 0) exit(1);
++    if (putchar('\n') == EOF) exit(1);
++}
++
+ static void *worker_pipeline(void *shared, int step, void *in)
+ {
+ 	int i, j, k;
+     pipeline_t *p = (pipeline_t*)shared;
+     if (step == 0) { // step 0: read sequences
+-		int with_qual = (!!(p->opt->flag & MM_F_OUT_SAM) && !(p->opt->flag & MM_F_NO_QUAL));
+-		int with_comment = !!(p->opt->flag & MM_F_COPY_COMMENT);
++		int with_qual = !p->votes && (!!(p->opt->flag & MM_F_OUT_SAM) && !(p->opt->flag & MM_F_NO_QUAL));
++		int with_comment = p->votes != NULL || !!(p->opt->flag & MM_F_COPY_COMMENT);
+ 		int frag_mode = (p->n_fp > 1 || !!(p->opt->flag & MM_F_FRAG_MODE));
+         step_t *s;
+         s = (step_t*)calloc(1, sizeof(step_t));
+@@ -552,6 +629,8 @@ static void *worker_pipeline(void *shared, int step, void *in)
+ 		else s->seq = mm_bseq_read3(p->fp[0], p->mini_batch_size, with_qual, with_comment, frag_mode, &s->n_seq);
+ 		if (s->seq) {
+ 			s->p = p;
++            if (p->design) s->calls = calloc(s->n_seq, sizeof(design_call));
++            if (p->design && !s->calls) abort();
+ 			for (i = 0; i < s->n_seq; ++i)
+ 				s->seq[i].rid = p->n_processed++;
+ 			s->buf = (mm_tbuf_t**)calloc(p->n_threads, sizeof(mm_tbuf_t*));
+@@ -573,6 +652,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
+ 		} else free(s);
+     } else if (step == 1) { // step 1: map
+ 		if (p->n_parts > 0) merge_hits((step_t*)in);
++		else if (p->votes && p->design) kt_for(p->n_threads, worker_design_block, in, (((step_t*)in)->n_frag + 15L) / 16);
+ 		else kt_for(p->n_threads, worker_for, in, ((step_t*)in)->n_frag);
+ 		return in;
+     } else if (step == 2) { // step 2: output
+@@ -586,6 +666,27 @@ static void *worker_pipeline(void *shared, int step, void *in)
+ 			int seg_st = s->seg_off[k], seg_en = s->seg_off[k] + s->n_seg[k];
+ 			for (i = seg_st; i < seg_en; ++i) {
+ 				mm_bseq1_t *t = &s->seq[i];
++                if (p->votes) {
++                    if (s->n_seg[k]!=1) { fprintf(stderr,"Merged single-end reads required.\n"); exit(1); }
++                    int label=-1;
++                    if (s->calls) label=s->calls[i].label;
++                    else for (j=0; j<s->n_reg[i]; ++j) {
++                        const mm_reg1_t *r=&s->reg[i][j];
++                        if (r->sam_pri && r->mapq>=1) { label=r->rid; break; }
++                    }
++                    vote_add(p->votes, t->comment, label, s->calls ? s->calls[i].method : DESIGN_MAPPER);
++                    continue;
++                }
++                if (s->calls && s->calls[i].method == DESIGN_EXACT) {
++                    const design_call *c = &s->calls[i];
++                    if (c->strand) mm_revcomp_bseq(t);
++                    if (fprintf(stdout,"%s\t%d\t%s\t1\t255\t%dM\t*\t0\t0\t%s\t%s\tNM:i:0\tAS:i:%d\txa:i:1\txe:Z:exact",
++                                t->name,c->strand?16:0,mi->seq[c->label].name,t->l_seq,t->seq,
++                                t->qual?t->qual:"*",t->l_seq*p->opt->a)<0) exit(1);
++                    if (t->comment && fprintf(stdout,"\t%s",t->comment)<0) exit(1);
++                    if (putchar('\n') == EOF) exit(1);
++                    continue;
++                }
+ 				if (p->opt->split_prefix && p->n_parts == 0) { // then write to temporary files
+ 					mm_err_fwrite(&s->n_reg[i],    sizeof(int), 1, p->fp_split);
+ 					mm_err_fwrite(&s->rep_len[i],  sizeof(int), 1, p->fp_split);
+@@ -615,14 +716,14 @@ static void *worker_pipeline(void *shared, int step, void *in)
+ 							mm_write_sam3(&p->str, mi, t, i - seg_st, j, s->n_seg[k], &s->n_reg[seg_st], (const mm_reg1_t*const*)&s->reg[seg_st], km, p->opt->flag, s->rep_len[i]);
+ 						else
+ 							mm_write_paf4(&p->str, mi, t, r, km, p->opt->flag, s->rep_len[i], s->n_seg[k], i - seg_st);
+-						mm_err_puts(p->str.s);
++						design_record(p->str.s,s->calls ? &s->calls[i] : NULL,mi,r);
+ 					}
+ 				} else if ((p->opt->flag & MM_F_PAF_NO_HIT) || ((p->opt->flag & MM_F_OUT_SAM) && !(p->opt->flag & MM_F_SAM_HIT_ONLY))) { // output an empty hit, if requested
+ 					if (p->opt->flag & MM_F_OUT_SAM)
+ 						mm_write_sam3(&p->str, mi, t, i - seg_st, -1, s->n_seg[k], &s->n_reg[seg_st], (const mm_reg1_t*const*)&s->reg[seg_st], km, p->opt->flag, s->rep_len[i]);
+ 					else
+ 						mm_write_paf4(&p->str, mi, t, 0, 0, p->opt->flag, s->rep_len[i], s->n_seg[k], i - seg_st);
+-					mm_err_puts(p->str.s);
++					design_record(p->str.s,s->calls ? &s->calls[i] : NULL,mi,NULL);
+ 				}
+ 			}
+ 			for (i = seg_st; i < seg_en; ++i) {
+@@ -633,7 +734,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
+ 				if (s->seq[i].comment) free(s->seq[i].comment);
+ 			}
+ 		}
+-		free(s->reg); free(s->n_reg); free(s->seq); // seg_off, n_seg, rep_len and frag_gap were allocated with reg; no memory leak here
++		free(s->calls); free(s->reg); free(s->n_reg); free(s->seq); // seg_off, n_seg, rep_len and frag_gap were allocated with reg; no memory leak here
+ 		km_destroy(km);
+ 		if (mm_verbose >= 3)
+ 			fprintf(stderr, "[M::%s::%.3f*%.2f] mapped %d sequences\n", __func__, realtime() - mm_realtime0, cputime() / (realtime() - mm_realtime0), s->n_seq);
+@@ -674,9 +775,46 @@ int mm_map_file_frag(const mm_idx_t *idx, int n_segs, const char **fn, const mm_
+ 	pl.mini_batch_size = opt->mini_batch_size;
+ 	if (opt->split_prefix)
+ 		pl.fp_split = mm_split_init(opt->split_prefix, idx);
++    const int64_t supported = MM_F_SR | MM_F_FRAG_MODE | MM_F_NO_PRINT_2ND |
++        MM_F_2_IO_THREADS | MM_F_HEAP_SORT | MM_F_OUT_SAM | MM_F_CIGAR;
++    if (getenv("MPRA_DESIGN_ASSIGN") && strcmp(getenv("MPRA_DESIGN_ASSIGN"),"1")==0) {
++        if (n_segs!=1 || (opt->flag & ~MM_F_COPY_COMMENT)!=supported || opt->split_prefix || idx->n_alt ||
++            !(pl.design=design_open(idx))) {
++            fprintf(stderr,"Design assignment requires one short-oligo index (<=512 bp), merged input and -ax sr.\n");
++            exit(1);
++        }
++    }
++    if (getenv("MPRA_BARCODE_TABLE") && strcmp(getenv("MPRA_BARCODE_TABLE"),"1")==0) {
++        if (n_segs!=1 || (opt->flag & ~MM_F_COPY_COMMENT)!=supported || opt->split_prefix) {
++            fprintf(stderr,"Barcode output requires one merged input and -ax sr.\n"); exit(1);
++        }
++        pl.votes=vote_open(idx);
++        pl.support_gate = pl.design && vote_has_support(pl.votes);
++    }
++    const char *reuse = getenv("MPRA_MM2_SINGLETON");
++    if (reuse && strcmp(reuse, "1") == 0 && n_segs == 1 && opt->flag == supported &&
++        !opt->split_prefix && !idx->n_alt && !mm_dbg_flag) {
++        pl.mpra_caches = (mpra_cache_t*)calloc(pl.n_threads, sizeof(mpra_cache_t));
++        if (pl.mpra_caches) for (i = 0; i < pl.n_threads; ++i)
++            pl.mpra_caches[i].slots = (mpra_entry_t*)calloc(MPRA_SLOTS, sizeof(mpra_entry_t));
++    }
+ 	pl_threads = n_threads == 1? 1 : (opt->flag&MM_F_2_IO_THREADS)? 3 : 2;
+ 	kt_pipeline(pl_threads, worker_pipeline, &pl, 3);
+-
++    if (pl.mpra_caches) {
++        uint64_t checks = 0, hits = 0, stores = 0;
++        for (i = 0; i < pl.n_threads; ++i) {
++            checks += pl.mpra_caches[i].checks;
++            hits += pl.mpra_caches[i].hits;
++            stores += pl.mpra_caches[i].stores;
++            free(pl.mpra_caches[i].slots);
++        }
++        fprintf(stderr,"[mpra-singleton] checks=%llu hits=%llu stores=%llu\n",
++                (unsigned long long)checks,(unsigned long long)hits,(unsigned long long)stores);
++        free(pl.mpra_caches);
++    }
++
++    vote_finish(pl.votes);
++    design_close(pl.design);
+ 	free(pl.str.s);
+ 	if (pl.fp_split) fclose(pl.fp_split);
+ 	for (i = 0; i < pl.n_fp; ++i)
+diff --git a/minimap.h b/minimap.h
+index 41fe462..738f119 100644
+--- a/minimap.h
++++ b/minimap.h
+@@ -5,7 +5,7 @@
+ #include <stdio.h>
+ #include <sys/types.h>
+ 
+-#define MM_VERSION "2.30-r1287"
++#define MM_VERSION "2.30-r1287-mpra-day3"
+ 
+ #define MM_F_NO_DIAG       (0x001LL) // no exact diagonal hit
+ #define MM_F_NO_DUAL       (0x002LL) // skip pairs where query name is lexicographically larger than target name
+@@ -205,6 +205,7 @@ typedef struct {
+ 
+ // memory buffer for thread-local storage during mapping
+ struct mm_tbuf_s {
++	struct mpra_cache_s *mpra_cache;
+ 	void *km;
+ 	int rep_len, frag_gap;
+ };
+diff --git a/mmpriv.h b/mmpriv.h
+index e00a463..1d47ecc 100644
+--- a/mmpriv.h
++++ b/mmpriv.h
+@@ -90,6 +90,8 @@ void mm_idxopt_init(mm_idxopt_t *opt);
+ const uint64_t *mm_idx_get(const mm_idx_t *mi, uint64_t minier, int *n);
+ int32_t mm_idx_cal_max_occ(const mm_idx_t *mi, float f);
+ int mm_idx_getseq2(const mm_idx_t *mi, int is_rev, uint32_t rid, uint32_t st, uint32_t en, uint8_t *seq);
++uint64_t mpra_anchor_key(mm128_t first);
++uint32_t mpra_region_hash(uint64_t key, uint32_t count, uint32_t name_hash);
+ mm_reg1_t *mm_gen_regs(void *km, uint32_t hash, int qlen, int n_u, uint64_t *u, mm128_t *a, int is_qstrand);
+ int mm_idx_bed_read(mm_idx_t *mi, const char *fn, int read_junc);
+ int mm_idx_jjump_read(mm_idx_t *mi, const char *fn, int flag, int min_sc);
+diff --git a/mpra_support.h b/mpra_support.h
+new file mode 100644
+index 0000000..077eef6
+--- /dev/null
++++ b/mpra_support.h
+@@ -0,0 +1,32 @@
++#ifndef MPRA_SUPPORT_H
++#define MPRA_SUPPORT_H
++#include <stdint.h>
++#include <string.h>
++enum { MPRA_SUPPORT_BITS = 21, MPRA_SUPPORT_SIZE = 1 << MPRA_SUPPORT_BITS };
++
++static inline uint32_t support_mix(uint32_t x) {
++    x ^= x >> 16; x *= UINT32_C(0x7feb352d);
++    x ^= x >> 15; x *= UINT32_C(0x846ca68b);
++    return x ^ (x >> 16);
++}
++
++static inline int barcode_code(const char *s, int width, uint32_t *code) {
++    uint32_t key = 0;
++    for (int i=0; i<width; ++i) {
++        unsigned b;
++        switch (s[i]) {
++            case 'A': b=0; break; case 'C': b=1; break;
++            case 'G': b=2; break; case 'T': b=3; break; default: return 0;
++        }
++        key = (key << 2) | b;
++    }
++    if (s[width] && s[width] != ',' && s[width] != ' ' && s[width] != '\t') return 0;
++    *code = key;
++    return 1;
++}
++
++static inline uint32_t support_slot(uint32_t key, int row) {
++    return (uint32_t)row * MPRA_SUPPORT_SIZE +
++        (support_mix(key ^ (row ? UINT32_C(0x9e3779b9) : 0)) & (MPRA_SUPPORT_SIZE - 1));
++}
++#endif
+diff --git a/singleton.h b/singleton.h
+new file mode 100644
+index 0000000..7b58ff3
+--- /dev/null
++++ b/singleton.h
+@@ -0,0 +1,56 @@
++/* Private to the patched minimap2 v2.30 CLI. Each mapping worker owns one table. */
++#define MPRA_SLOTS 16384
++#define MPRA_MAX_BASES 320
++typedef struct {
++    int length, rep_len, frag_gap;
++    uint64_t anchor_key;
++    uint32_t chain_count;
++    mm_reg1_t reg;
++    uint32_t extra[sizeof(mm_extra_t) / sizeof(uint32_t) + 1];
++    char sequence[MPRA_MAX_BASES];
++} mpra_entry_t;
++
++typedef struct mpra_cache_s {
++    uint64_t checks, hits, stores;
++    mpra_entry_t *slots;
++} mpra_cache_t;
++
++static mpra_entry_t *mpra_slot(mpra_cache_t *cache, const char *seq, int len)
++{
++    uint64_t h = len, word;
++    int i = 0;
++    while (i + 8 <= len) {
++        memcpy(&word, seq + i, sizeof(word));
++        h = (h ^ word) * UINT64_C(0x9e3779b185ebca87);
++        i += 8;
++    }
++    word = 0;
++    memcpy(&word, seq + i, len - i);
++    h = (h ^ word) * UINT64_C(0x9e3779b185ebca87);
++    return &cache->slots[(h ^ (h >> 32)) & (MPRA_SLOTS - 1)];
++}
++
++static int mpra_restore(const mpra_entry_t *entry, const char *seq, int len, uint32_t name_hash,
++                        mm_tbuf_t *b, int *n_regs, mm_reg1_t **regs)
++{
++    mm_reg1_t *r;
++    if (entry->length != len || memcmp(entry->sequence, seq, len) != 0) return 0;
++    r = (mm_reg1_t*)malloc(sizeof(*r));
++    if (!r) return 0;
++    *r = entry->reg;
++    r->p = (mm_extra_t*)calloc(entry->extra[0], sizeof(uint32_t));
++    if (!r->p) { free(r); return 0; }
++    memcpy(r->p, entry->extra, sizeof(entry->extra));
++    r->hash = mpra_region_hash(entry->anchor_key, entry->chain_count, name_hash);
++    *regs = r; *n_regs = 1;
++    b->rep_len = entry->rep_len; b->frag_gap = entry->frag_gap;
++    return 1;
++}
++
++static int mpra_eligible(const mm_reg1_t *r, int len)
++{
++    return r && r->p && r->sam_pri && !r->split && !r->inv && !r->split_inv &&
++           r->qs == 0 && r->qe == len && r->mlen == len && r->blen == len &&
++           r->p->n_ambi == 0 && r->p->n_cigar == 1 && r->p->cigar[0] == ((uint32_t)len << 4) &&
++           r->p->capacity >= sizeof(mm_extra_t) / 4 + 1;
++}
+diff --git a/votes.cpp b/votes.cpp
+new file mode 100644
+index 0000000..6922c3a
+--- /dev/null
++++ b/votes.cpp
+@@ -0,0 +1,259 @@
++#include "design.h"
++#include "mpra_support.h"
++extern "C" void radix_sort_64(uint64_t*,uint64_t*);
++#include <algorithm>
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <queue>
++#include <numeric>
++#include <array>
++#include <string>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++[[noreturn]] void fail(const char *message) {
++    std::fprintf(stderr,"MPRA barcode consensus: %s\n",message);
++    std::exit(1);
++}
++struct tally {
++    const mm_idx_t *ref;
++    uint32_t barcode=0, previous=0, winner=0;
++    uint64_t total=0, run=0, best=0;
++    int width;
++    tally(const mm_idx_t *r, int length): ref(r), width(length) {}
++    void finish_run() {
++        if (previous == UINT32_MAX) {
++            // Even a stale or mismatched upper bound must never silently change a dictionary.
++            if (run >= 3) { std::fputs("Barcode support certificate failed.\n", stderr); std::exit(75); }
++        } else if (previous && run>best) { best=run; winner=previous; }
++    }
++    void emit() {
++        finish_run();
++        if (best<3 || best*4<total*3) return;
++        char text[17];
++        text[width] = 0;
++        uint32_t bases = barcode;
++        for (int i = width - 1; i >= 0; --i) {
++            text[i] = "ACGT"[bases & 3];
++            bases >>= 2;
++        }
++        if (std::fprintf(stdout,"%s\t%s\n",text,ref->seq[winner-1].name)<0) fail("output failed");
++    }
++    void consume(uint64_t key) {
++        uint32_t bc=key>>32, label=key;
++        if (total && bc!=barcode) { emit(); total=run=best=winner=previous=0; }
++        if (total && previous!=label) { finish_run(); run=0; }
++        barcode=bc; previous=label; ++total; ++run;
++    }
++};
++struct chunk { uint64_t key; size_t id; int method; };
++bool operator<(const chunk &a, const chunk &b) {
++    return a.key != b.key ? a.key > b.key : a.method > b.method;
++}
++
++struct evidence_order {
++    std::vector<uint32_t> rank;
++    std::vector<const char *> names;
++    std::array<int,6> method_rank;
++    std::array<const char *,6> methods;
++    std::array<std::vector<uint64_t>,6> pending;
++    size_t size = 0;
++
++    void build(const mm_idx_t *ref) {
++        // Place abstentions in the same C-locale ordering as reference labels.
++        std::vector<uint32_t> ids(size_t(ref->n_seq) + 1);
++        std::iota(ids.begin(), ids.end(), uint32_t(0));
++        auto name = [ref](uint32_t i) { return i ? ref->seq[i-1].name : "other"; };
++        std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
++            return std::strcmp(name(a), name(b)) < 0;
++        });
++        rank.resize(ids.size());
++        for (uint32_t i : ids) {
++            if (names.empty() || std::strcmp(name(i), names.back()) != 0) names.push_back(name(i));
++            rank[i] = uint32_t(names.size() - 1);
++        }
++        std::array<int,6> codes = {{0,1,2,3,4,5}};
++        std::sort(codes.begin(), codes.end(), [](int a, int b) {
++            return std::strcmp(design_method_name(a), design_method_name(b)) < 0;
++        });
++        for (size_t i=0; i<codes.size(); ++i) {
++            method_rank[codes[i]] = int(i);
++            methods[i] = design_method_name(codes[i]);
++        }
++    }
++};
++}
++struct vote_buffer {
++    const mm_idx_t *reference;
++    size_t limit=1U<<20;
++    int width = 15;
++    bool evidence = false, ordered = false;
++    evidence_order order;
++    std::vector<unsigned char> support;
++    uint64_t skipped = 0;
++    std::vector<uint64_t> votes;
++    struct cursor { off_t offset; size_t remaining, pos, end; int method; const uint64_t *memory; };
++    std::vector<cursor> runs;
++    FILE *spool=nullptr;
++    explicit vote_buffer(const mm_idx_t *idx):reference(idx) {
++        if (const char *s = std::getenv("MPRA_BARCODE_LENGTH")) {
++            char *end;
++            long n = std::strtol(s, &end, 10);
++            if (*end || n < 1 || n > 16) fail("expected barcode length 1 through 16");
++            width = static_cast<int>(n);
++        }
++        const char *mode = std::getenv("MPRA_VOTE_EVIDENCE");
++        evidence = mode && std::strcmp(mode, "1") == 0;
++        ordered = mode && std::strcmp(mode, "2") == 0;
++        if (ordered) order.build(idx);
++        const char *path = std::getenv("MPRA_SUPPORT_FILE");
++        if (path && *path && !ordered && !evidence) {
++            FILE *f = fopen(path,"rb");
++            unsigned char header[5];
++            support.resize(2 * MPRA_SUPPORT_SIZE);
++            if (!f || fread(header,1,5,f)!=5 || memcmp(header,"MPR3",4) || header[4]!=width ||
++                    fread(support.data(),1,support.size(),f)!=support.size() || fgetc(f)!=EOF || ferror(f))
++                fail("invalid barcode support file");
++            fclose(f);
++        }
++        for (uint32_t i = 0; i < idx->n_seq; ++i)
++            if (!std::strcmp(idx->seq[i].name, "other") || !std::strcmp(idx->seq[i].name, "ambiguous"))
++                fail("reference name collides with a reserved assignment label");
++        if (const char *s=std::getenv("MPRA_VOTE_CHUNK")) {
++            char *end=nullptr; unsigned long n=std::strtoul(s,&end,10);
++            if (*end || n<128 || n>(1U<<24)) fail("invalid MPRA_VOTE_CHUNK");
++            limit=n;
++        }
++    }
++    FILE *new_run() {
++        const char *tmp=std::getenv("TMPDIR");
++        std::string name=std::string(tmp?tmp:"/tmp")+"/mpra-vote-XXXXXX";
++        std::vector<char> path(name.begin(),name.end()); path.push_back(0);
++        int fd=mkstemp(path.data());
++        if (fd<0) fail("cannot create sorted run");
++        if (unlink(path.data())!=0) fail("cannot unlink temporary sorted run");
++        FILE *stream=fdopen(fd,"w+b");
++        if (!stream) fail("cannot open sorted run");
++        return stream;
++    }
++    void seal(std::vector<uint64_t> &keys, int method, bool disk) {
++        if (keys.empty()) return;
++        radix_sort_64(keys.data(), keys.data() + keys.size());
++        if (!disk) {
++            runs.push_back({0, 0, 0, keys.size(), method, keys.data()});
++            return;
++        }
++        if (!spool) spool = new_run();
++        off_t offset = ftello(spool);
++        if (offset < 0 || fwrite(keys.data(), sizeof(uint64_t), keys.size(), spool) != keys.size())
++            fail("cannot write sorted block");
++        runs.push_back({offset, keys.size(), 0, 0, method, nullptr});
++        keys.clear();
++    }
++    void seal_evidence(bool disk) {
++        for (size_t m=0; m<order.pending.size(); ++m) seal(order.pending[m], int(m), disk);
++        order.size = 0;
++    }
++    bool take(size_t id, size_t block, uint64_t *buffer, uint64_t &key) {
++        auto &r=runs[id];
++        if (r.memory) {
++            if (r.pos == r.end) return false;
++            key = r.memory[r.pos++];
++            return true;
++        }
++        uint64_t *slice=buffer+id*block;
++        if(r.pos==r.end) {
++            if(!r.remaining) return false;
++            size_t count=std::min(block,r.remaining),bytes=count*sizeof(uint64_t),got=0;
++            while(got<bytes) {
++                ssize_t n=pread(fileno(spool),reinterpret_cast<char*>(slice)+got,bytes-got,r.offset+got);
++                if(n<0 && errno==EINTR) continue;
++                if(n<=0) fail("cannot read sorted block");
++                got+=size_t(n);
++            }
++            r.offset+=bytes; r.remaining-=count; r.pos=0; r.end=count;
++        }
++        key=slice[r.pos++]; return true;
++    }
++};
++extern "C" vote_buffer *vote_open(const mm_idx_t *idx) { return new vote_buffer(idx); }
++extern "C" int vote_has_support(const vote_buffer *v) { return !v->support.empty(); }
++extern "C" int vote_below_support(const vote_buffer *v, const char *comment) {
++    const char *tag = comment ? strstr(comment,"XI:Z:") : nullptr;
++    if (!tag) fail("merged FASTQ requires an XI:Z: barcode");
++    uint32_t key;
++    if (!barcode_code(tag+5,v->width,&key)) return 1;
++    return v->support[support_slot(key,0)] < 3 || v->support[support_slot(key,1)] < 3;
++}
++extern "C" void vote_add(vote_buffer *v, const char *comment, int label, int method) {
++    const char *s=comment?strstr(comment,"XI:Z:"):nullptr;
++    if (!s) fail("merged FASTQ requires an XI:Z: barcode");
++    s+=5;
++    uint32_t code;
++    if (!barcode_code(s, v->width, &code)) return;
++    if (label == -2) ++v->skipped;
++    if (v->ordered) {
++        auto &o = v->order;
++        o.pending[o.method_rank[method]].push_back((uint64_t(code) << 32) | o.rank[uint32_t(label+1)]);
++        if (++o.size == v->limit) v->seal_evidence(true);
++        return;
++    }
++    if (v->evidence) {
++        const char *name = label >= 0 ? v->reference->seq[label].name : "other";
++        if (std::fprintf(stdout, "%.*s\t%s\t%s\n", v->width, s, name, design_method_name(method)) < 0)
++            fail("evidence output failed");
++        return;
++    }
++    v->votes.push_back((uint64_t(code)<<32)|uint32_t(label+1));
++    if(v->votes.size()==v->limit) v->seal(v->votes, 0, true);
++}
++extern "C" void vote_finish(vote_buffer *v) {
++    if (!v) return;
++    tally t(v->reference, v->width);
++    if (!v->ordered && v->runs.empty()) {
++        if(!v->votes.empty()) radix_sort_64(v->votes.data(),v->votes.data()+v->votes.size());
++        for(auto key:v->votes) t.consume(key);
++    } else {
++        if (v->ordered) v->seal_evidence(v->spool != nullptr);
++        else v->seal(v->votes, 0, true);
++        if (v->spool && fflush(v->spool)) fail("cannot flush sorted blocks");
++        size_t block=std::max(size_t(1),std::min(size_t(512),(1U<<20)/std::max(size_t(1),v->runs.size())));
++        std::vector<uint64_t> buffer(v->runs.size()*block);
++        std::priority_queue<chunk> queue;
++        for(size_t i=0;i<v->runs.size();++i) {
++            uint64_t key;
++            if(!v->take(i,block,buffer.data(),key)) fail("empty sorted block");
++            queue.push({key,i,v->runs[i].method});
++        }
++        std::string text;
++        char barcode[16];
++        uint64_t previous = UINT64_MAX;
++        while(!queue.empty()) {
++            auto c=queue.top(); queue.pop();
++            if (v->ordered) {
++                uint64_t bc = c.key >> 32;
++                if (previous != bc) {
++                    previous = bc;
++                    for (int j=v->width-1; j>=0; --j) { barcode[j]="ACGT"[bc & 3]; bc >>= 2; }
++                }
++                text.append(barcode,v->width);
++                text += '\t'; text += v->order.names[uint32_t(c.key)];
++                text += '\t'; text += v->order.methods[c.method]; text += '\n';
++                if (text.size() >= 65536) {
++                    if (fwrite(text.data(), 1, text.size(), stdout) != text.size()) fail("evidence write failed");
++                    text.clear();
++                }
++            } else t.consume(c.key);
++            if(v->take(c.id,block,buffer.data(),c.key)) queue.push(c);
++        }
++        if (fwrite(text.data(), 1, text.size(), stdout) != text.size()) fail("evidence write failed");
++        if (v->spool) fclose(v->spool);
++    }
++    if(t.total) t.emit();
++    if(fflush(stdout)!=0) fail("output failed");
++    if (!v->support.empty()) std::fprintf(stderr, "[mpra-support] skipped=%llu\n", (unsigned long long)v->skipped);
++    delete v;
++}

@@ -1,0 +1,121 @@
+diff --git a/workflow/rules/assignment.smk b/workflow/rules/assignment.smk
+index 39f8fa0..072ca7d 100644
+--- a/workflow/rules/assignment.smk
++++ b/workflow/rules/assignment.smk
+@@ -197,6 +197,7 @@ include: "assignment/mapping_exact.smk"
+ include: "assignment/mapping_bwa.smk"
+ include: "assignment/mapping_bbmap.smk"
+ include: "assignment/mapping_pbmm2.smk"
++include: "assignment/mapping_minimap2_design.smk"
+ 
+ 
+ rule assignment_collectBCs:
+@@ -238,7 +239,7 @@ Filter the barcodes file based on the config given in the config-file.
+ FIXME: Limitation is that oligos cannot have a name ambiguous or other.
+ """
+     input:
+-        assignment="results/assignment/{assignment}/barcodes_incl_other.tsv.gz",
++        assignment=getAssignmentEvidence,
+         script=getScript("assignment/filterAssignmentTsv.py"),
+     output:
+         final="results/assignment/{assignment}/assignment_barcodes.{assignment_config}.tsv.gz",
+diff --git a/workflow/rules/assignment/common.smk b/workflow/rules/assignment/common.smk
+index 1fb4e6d..e2a972e 100644
+--- a/workflow/rules/assignment/common.smk
++++ b/workflow/rules/assignment/common.smk
+@@ -117,3 +117,9 @@ def getDesignCheckWindowArgs(assignment):
+     length = getDesignCheckConfig(assignment).get("sequence_length")
+ 
+     return f"--start {start} --length {length}"
++
++
++def getAssignmentEvidence(wc):
++    if config["assignments"][wc.assignment]["alignment_tool"]["tool"] == "minimap2-design":
++        return f"results/assignment/{wc.assignment}/minimap2-design/evidence.tsv.gz"
++    return f"results/assignment/{wc.assignment}/barcodes_incl_other.tsv.gz"
+diff --git a/workflow/rules/assignment/mapping_minimap2_design.smk b/workflow/rules/assignment/mapping_minimap2_design.smk
+new file mode 100644
+index 0000000..8e3696f
+--- /dev/null
++++ b/workflow/rules/assignment/mapping_minimap2_design.smk
+@@ -0,0 +1,34 @@
++def minimap2_design_reads(wc):
++    assignment = config["assignments"][wc.assignment]
++    if assignment["alignment_tool"]["tool"] != "minimap2-design" or "long_read_input" in assignment:
++        raise ValueError("minimap2-design requires a short-read assignment")
++    if not 1 <= assignment["bc_length"] <= 16:
++        raise ValueError("minimap2-design supports barcode lengths from 1 to 16")
++    return expand(getMappingRead(wc.assignment), assignment=wc.assignment, split=range(getAssignmentSplitNumber()))
++
++
++rule assignment_minimap2_design_evidence:
++    input:
++        reads=minimap2_design_reads,
++        ref="results/assignment/{assignment}/reference/reference.fa",
++        check="results/assignment/{assignment}/design_check.done",
++        binary=lambda wc: config["assignments"][wc.assignment]["alignment_tool"]["configs"]["binary"],
++    output:
++        "results/assignment/{assignment}/minimap2-design/evidence.tsv.gz",
++    log:
++        "results/logs/assignment/minimap2-design/{assignment}.log",
++    params:
++        width=lambda wc: config["assignments"][wc.assignment]["bc_length"],
++    threads: 4
++    conda:
++        getCondaEnv("default.yaml")
++    shell:
++        """
++        (
++            test "$({input.binary:q} --version)" = "2.30-r1287-mpra-day3"
++            unset MPRA_SUPPORT_FILE
++            export MPRA_DESIGN_ASSIGN=1 MPRA_MM2_SINGLETON=1 MPRA_FRAGMENT_REUSE=0
++            export MPRA_BARCODE_TABLE=1 MPRA_BARCODE_LENGTH={params.width} MPRA_VOTE_EVIDENCE=2
++            gzip -dc {input.reads:q} | {input.binary:q} -ax sr -K 4m -t {threads} {input.ref:q} - | gzip -n -1 > {output:q}
++        ) 2>{log:q}
++        """
+diff --git a/workflow/rules/assignment/statistic.smk b/workflow/rules/assignment/statistic.smk
+index 46510ae..f2d145a 100644
+--- a/workflow/rules/assignment/statistic.smk
++++ b/workflow/rules/assignment/statistic.smk
+@@ -8,7 +8,7 @@ rule assignment_statistic_totalCounts:
+ Statistic of the total (unfiltered counts).
+ """
+     input:
+-        bc="results/assignment/{assignment}/barcodes_incl_other.tsv.gz",
++        bc=getAssignmentEvidence,
+         script=getScript("assignment/statistic_total_counts.py"),
+     output:
+         "results/assignment/{assignment}/statistic/total_counts.tsv",
+diff --git a/workflow/schemas/config.schema.yaml b/workflow/schemas/config.schema.yaml
+index 68aa25e..0de0db2 100644
+--- a/workflow/schemas/config.schema.yaml
++++ b/workflow/schemas/config.schema.yaml
+@@ -40,10 +40,28 @@ properties:
+                   - exact
+                   - bwa
+                   - bbmap
++                  - minimap2-design
+                   - bwa-additional-filtering
+                   - pbmm2
+                 default: bbmap
+             allOf:
++              - if:
++                  properties:
++                    tool:
++                      const: minimap2-design
++                  required: [tool]
++                then:
++                  properties:
++                    configs:
++                      type: object
++                      properties:
++                        binary:
++                          type: string
++                          minLength: 1
++                          description: Path to the minimap2 assignment executable
++                      required: [binary]
++                      additionalProperties: false
++                  required: [configs]
+               - if:
+                   properties:
+                     tool:
